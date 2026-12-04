@@ -3,6 +3,7 @@ package com.nathan.chesscamera
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.util.Log
 import org.tensorflow.lite.DataType
@@ -16,7 +17,9 @@ object TfliteSpike {
     private const val TAG = "TFLITE_SPIKE"
     private const val MODEL_FILE = "last_recal.tflite"
     private const val INPUT_SIZE = 960
-    private const val PADDING_COLOR = 114f  // Gray color used by YOLO for letterboxing
+    private const val NUM_CHANNELS = 3
+    private const val NUM_OUTPUT_CHANNELS = 17
+    private const val PADDING_COLOR = 114
 
     fun runTest(context: Context, testBitmap: Bitmap) {
         var interpreter: Interpreter? = null
@@ -36,47 +39,38 @@ object TfliteSpike {
             Log.d(TAG, "Output shape: ${outputTensor.shape().contentToString()}")
             Log.d(TAG, "Output type: ${outputTensor.dataType()}")
 
-            // 2. Preprocess image with letterboxing (matches Python's LetterBox)
-            val inputBuffer = preprocessImage(testBitmap)
-
-            // 3. Allocate output buffer [1, 17, 18900]
-            val outputShape = outputTensor.shape()
-            val outputType = outputTensor.dataType()
-
-            val bytesPerElement = when (outputType) {
-                DataType.FLOAT32, DataType.INT32 -> 4
-                DataType.UINT8, DataType.INT8, DataType.BOOL -> 1
-                else -> throw IllegalArgumentException(
-                    "Unsupported output data type: $outputType"
-                )
+            require(inputTensor.shape().contentEquals(
+                intArrayOf(1, 3, INPUT_SIZE, INPUT_SIZE)
+            )) {
+                "Unexpected input shape"
             }
 
-            var outputElements = 1
-            for (dimension in outputShape) {
-                outputElements *= dimension
+            require(outputTensor.dataType() == DataType.FLOAT32) {
+                "Expected FLOAT32 output, got ${outputTensor.dataType()}"
+            }
+
+            val inputBuffer = preprocessImage(testBitmap)
+
+            val outputShape = outputTensor.shape()
+            val outputElements = outputShape.fold(1) { total, dimension ->
+                total * dimension
             }
 
             val outputBuffer = ByteBuffer
-                .allocateDirect(outputElements * bytesPerElement)
+                .allocateDirect(outputElements * 4)
                 .order(ByteOrder.nativeOrder())
 
-            // 4. Run inference
             Log.d(TAG, "Starting inference...")
 
             val startTime = System.currentTimeMillis()
 
             interpreter.run(inputBuffer, outputBuffer)
 
-            val endTime = System.currentTimeMillis()
+            val elapsed = System.currentTimeMillis() - startTime
+            Log.d(TAG, "Inference completed in $elapsed ms")
 
-            Log.d(
-                TAG,
-                "Inference completed in ${endTime - startTime} ms!"
-            )
-
-            // 5. Decode output to find corners
             outputBuffer.rewind()
-            decodeOutput(outputBuffer, outputShape, outputType)
+            decodeOutput(outputBuffer, outputShape)
 
         } catch (e: Exception) {
             Log.e(TAG, "TFLite failed: ${e.message}", e)
@@ -87,134 +81,135 @@ object TfliteSpike {
     }
 
     /**
-     * Preprocess image to match Python's LetterBox preprocessing:
-     * 1. Letterbox the image to 960x960 with gray padding
-     * 2. Convert to RGB (Python uses cv2 which is BGR, then ::-1 to flip to RGB)
-     * 3. Normalize to 0-1
-     * 4. Convert to NCHW format [1, 3, 960, 960]
+     * Creates a 960x960 letterboxed image and writes it in NCHW order:
+     * all R values, then all G values, then all B values.
      */
     private fun preprocessImage(bitmap: Bitmap): ByteBuffer {
-        val letterboxed = letterbox(bitmap, INPUT_SIZE, PADDING_COLOR)
-        
-        // Convert to RGB and normalize
-        val rgb = Bitmap.createBitmap(letterboxed.width, letterboxed.height, Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(rgb)
-        canvas.drawBitmap(letterboxed, 0f, 0f, null)
-        
-        val pixels = IntArray(letterboxed.width * letterboxed.height)
-        rgb.getPixels(pixels)
-        
-        // Create input buffer: [1, 3, 960, 960] floats
-        val bufferSize = 1 * 3 * INPUT_SIZE * INPUT_SIZE * 4
-        val buffer = ByteBuffer.allocateDirect(bufferSize).order(ByteOrder.nativeOrder())
-        
-        for (y in 0 until INPUT_SIZE) {
-            for (x in 0 until INPUT_SIZE) {
-                val pixel = pixels[y * INPUT_SIZE + x]
-                val r = Color.red(pixel) / 255f
-                val g = Color.green(pixel) / 255f
-                val b = Color.blue(pixel) / 255f
-                
-                // NCHW format: channel, height, width
-                buffer.putFloat(r)
-                buffer.putFloat(g)
-                buffer.putFloat(b)
-            }
+        val letterboxed = letterbox(bitmap)
+
+        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+        letterboxed.getPixels(
+            pixels,
+            0,
+            INPUT_SIZE,
+            0,
+            0,
+            INPUT_SIZE,
+            INPUT_SIZE
+        )
+
+        val planeSize = INPUT_SIZE * INPUT_SIZE
+        val buffer = ByteBuffer
+            .allocateDirect(NUM_CHANNELS * planeSize * 4)
+            .order(ByteOrder.nativeOrder())
+
+        // NCHW: R plane
+        for (pixel in pixels) {
+            buffer.putFloat(Color.red(pixel) / 255f)
         }
-        
+
+        // NCHW: G plane
+        for (pixel in pixels) {
+            buffer.putFloat(Color.green(pixel) / 255f)
+        }
+
+        // NCHW: B plane
+        for (pixel in pixels) {
+            buffer.putFloat(Color.blue(pixel) / 255f)
+        }
+
         buffer.rewind()
         return buffer
     }
 
-    /**
-     * Letterbox the image to target size with padding.
-     * Matches ultralytics.data.augment.LetterBox behavior.
-     */
-    private fun letterbox(bitmap: Bitmap, targetSize: Int, paddingColor: Float): Bitmap {
+    private fun letterbox(bitmap: Bitmap): Bitmap {
         val originalWidth = bitmap.width
         val originalHeight = bitmap.height
-        val scale = targetSize.toFloat() / maxOf(originalWidth, originalHeight)
-        
-        val newWidth = (originalWidth * scale).toInt()
-        val newHeight = (originalHeight * scale).toInt()
-        
-        // Resize
-        val scaled = Bitmap.createScaledBitmap(bitmap, newWidth, newHeight, true)
-        
-        // Create letterboxed image with padding
-        val letterboxed = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(letterboxed)
-        
-        // Fill with padding color (gray)
-        val padColor = Color.rgb(paddingColor.toInt(), paddingColor.toInt(), paddingColor.toInt())
-        canvas.drawColor(padColor)
-        
-        // Draw scaled image centered
-        val xOffset = (targetSize - newWidth) / 2f
-        val yOffset = (targetSize - newHeight) / 2f
-        canvas.drawBitmap(scaled, xOffset, yOffset, null)
-        
-        return letterboxed
+
+        val scale = INPUT_SIZE.toFloat() /
+            maxOf(originalWidth, originalHeight)
+
+        val newWidth = (originalWidth * scale + 0.5f).toInt()
+        val newHeight = (originalHeight * scale + 0.5f).toInt()
+
+        val scaled = Bitmap.createScaledBitmap(
+            bitmap, newWidth, newHeight, true
+        )
+
+        val paddingX = INPUT_SIZE - newWidth
+        val paddingY = INPUT_SIZE - newHeight
+
+        val left = kotlin.math.round(paddingX / 2f - 0.1f).toInt()
+        val top = kotlin.math.round(paddingY / 2f - 0.1f).toInt()
+
+        val result = Bitmap.createBitmap(
+            INPUT_SIZE,
+            INPUT_SIZE,
+            Bitmap.Config.ARGB_8888
+        )
+
+        val canvas = Canvas(result)
+        canvas.drawColor(Color.rgb(114, 114, 114))
+
+        canvas.drawBitmap(scaled, left.toFloat(), top.toFloat(), null)
+
+        Log.d(TAG, "Letterbox: ${originalWidth}x${originalHeight} -> ${newWidth}x${newHeight}, padding=($left,$top)")
+
+        return result
     }
 
     /**
      * Decode model output [1, 17, 18900] to find corner keypoints.
-     * YOLO pose format: 17 values per prediction (4 keypoints + 13 confidence/objectness)
+     * Shape is channel-first: 17 channels, 18900 spatial positions.
      */
-    private fun decodeOutput(buffer: ByteBuffer, shape: IntArray, dataType: DataType) {
+    private fun decodeOutput(buffer: ByteBuffer, shape: IntArray) {
         Log.d(TAG, "Decoding output...")
-        
-        // Shape should be [1, 17, 18900]
-        if (shape.size != 3 || shape[0] != 1 || shape[1] != 17) {
+
+        if (shape.size != 3 ||
+            shape[0] != 1 ||
+            shape[1] != NUM_OUTPUT_CHANNELS
+        ) {
             Log.e(TAG, "Unexpected output shape: ${shape.contentToString()}")
             return
         }
-        
+
+        val numChannels = shape[1]  // 17
         val numPredictions = shape[2]  // 18900
-        val keypointsPerPrediction = shape[1]  // 17
-        
-        // Read all predictions
-        val predictions = mutableListOf<FloatArray>()
-        
-        for (i in 0 until numPredictions) {
-            val pred = FloatArray(keypointsPerPrediction)
-            for (j in 0 until keypointsPerPrediction) {
-                pred[j] = when (dataType) {
-                    DataType.FLOAT32 -> buffer.float
-                    DataType.UINT8 -> buffer.get().toFloat() / 255f
-                    DataType.INT8 -> buffer.get().toFloat() / 127f
-                    else -> 0f
-                }
-            }
-            predictions.add(pred)
+
+        val values = FloatArray(numChannels * numPredictions)
+        for (i in 0 until values.size) {
+            values[i] = buffer.float
         }
-        
-        // Find best detection (highest confidence)
-        var bestConfidence = 0f
-        var bestKeypoints: FloatArray? = null
-        
-        for (pred in predictions) {
-            // For YOLO pose, confidence is typically in index 4 or 5
-            val confidence = pred[4]  // Objectness/confidence score
+
+        fun value(channel: Int, prediction: Int): Float {
+            return values[channel * numPredictions + prediction]
+        }
+
+        // Find best detection (highest class confidence in channel 4)
+        var bestConfidence = Float.NEGATIVE_INFINITY
+        var bestIndex = -1
+
+        for (i in 0 until numPredictions) {
+            val confidence = value(4, i)
             if (confidence > bestConfidence) {
                 bestConfidence = confidence
-                bestKeypoints = pred
+                bestIndex = i
             }
         }
-        
-        if (bestKeypoints != null && bestConfidence > 0.3f) {
-            Log.d(TAG, "Best detection confidence: $bestConfidence")
-            // Keypoints format: [x0, y0, x1, y1, x2, y2, x3, y3, ...confidences...]
-            val x0 = bestKeypoints[0] * INPUT_SIZE
-            val y0 = bestKeypoints[1] * INPUT_SIZE
-            val x1 = bestKeypoints[3] * INPUT_SIZE
-            val y1 = bestKeypoints[4] * INPUT_SIZE
-            val x2 = bestKeypoints[6] * INPUT_SIZE
-            val y2 = bestKeypoints[7] * INPUT_SIZE
-            val x3 = bestKeypoints[9] * INPUT_SIZE
-            val y3 = bestKeypoints[10] * INPUT_SIZE
-            
-            Log.d(TAG, "Corners: [($x0, $y0), ($x1, $y1), ($x2, $y2), ($x3, $y3)]")
+
+        Log.d(TAG, "Best detection: index=$bestIndex, confidence=$bestConfidence")
+
+        if (bestIndex >= 0) {
+            // Extract 4 keypoints from channels 5-16 (3 per keypoint: x, y, visibility)
+            for (k in 0 until 4) {
+                val baseChannel = 5 + k * 3
+
+                val x = value(baseChannel, bestIndex)
+                val y = value(baseChannel + 1, bestIndex)
+                val visibility = value(baseChannel + 2, bestIndex)
+
+                Log.d(TAG, "Corner $k: x=$x, y=$y, visibility=$visibility")
+            }
         } else {
             Log.d(TAG, "No valid detection found (best confidence: $bestConfidence)")
         }
